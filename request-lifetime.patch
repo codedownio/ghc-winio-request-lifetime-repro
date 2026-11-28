@@ -1,0 +1,313 @@
+--- a/libraries/ghc-internal/src/GHC/Internal/Event/Internal.hs
++++ b/libraries/ghc-internal/src/GHC/Internal/Event/Internal.hs
+@@ -18,6 +18,7 @@
+ 
+     -- Atomic ptr exchange for WinIO
+     , exchangePtr
++    , compareExchangePtr
+     ) where
+ 
+ import GHC.Internal.Foreign.C.Error (eINTR, getErrno, throwErrno)
+@@ -127,3 +128,12 @@
+   IO $ \s ->
+       case (atomicExchangeAddrAddr# dst val s) of
+         (# s2, old_val #) -> (# s2, Ptr old_val #)
++
++{-# INLINE compareExchangePtr #-}
++-- | @compareExchangePtr pptr old new@ stores @new@ at @pptr@ if it holds @old@,
++-- returning whether it did.
++compareExchangePtr :: Ptr (Ptr a) -> Ptr a -> Ptr a -> IO Bool
++compareExchangePtr (Ptr dst) (Ptr old) (Ptr new) =
++  IO $ \s ->
++      case (atomicCasAddrAddr# dst old new s) of
++        (# s2, prev #) -> (# s2, isTrue# (eqAddr# prev old) #)
+--- a/libraries/ghc-internal/src/GHC/Internal/Event/Windows/FFI.hsc
++++ b/libraries/ghc-internal/src/GHC/Internal/Event/Windows/FFI.hsc
+@@ -34,6 +34,7 @@
+     CompletionData(..),
+     CompletionCallback,
+     withRequest,
++    freeRequest,
+ 
+     -- * Overlapped
+     OVERLAPPED,
+@@ -53,6 +54,9 @@
+     cancelIoEx,
+     cancelIoEx',
+ 
++    -- * Completion notification modes
++    skipsCompletionPortOnSuccess,
++
+     -- * Monotonic time
+ 
+     -- ** GetTickCount
+@@ -86,7 +90,9 @@
+ import GHC.Internal.Windows
+ import qualified GHC.Internal.Event.Array as A
+ import qualified GHC.Internal.Windows     as Win32
++import GHC.Internal.IO (finally)
+ import GHC.Internal.IO.Handle.Internals (debugIO)
++import GHC.Internal.Bits ((.&.))
+ 
+ ------------------------------------------------------------------------
+ -- IOCP
+@@ -406,10 +412,15 @@
+ --    the native OS Handle not the Haskell one. i.e. remote-iserv.
+ 
+ -- See Note [AsyncHandles]
++--
++-- The request lives in a single malloc'd block holding the HASKELL_OVERLAPPED
++-- followed by its CompletionData.  When @f@ returns, @retire@ decides whether
++-- to free it now; if not, it must be freed later with 'freeRequest'.
+ withRequest :: Bool -> Word64 -> HANDLE -> IOCallback
++            -> (Ptr HASKELL_OVERLAPPED -> Ptr CompletionData -> IO Bool)
+             -> (Ptr HASKELL_OVERLAPPED -> Ptr CompletionData -> IO a)
+             -> IO a
+-withRequest async offset hdl cb f = do
++withRequest async offset hdl cb retire f = do
+     -- Create the completion record and store it.
+     -- We only need the record when we enqueue a request, however if we
+     -- delay creating it then we will run into a race condition where the
+@@ -422,30 +433,56 @@
+     -- Todo: Use a memory pool for this so we don't have to hit malloc every
+     --       time.  This would allow us to scale better.
+     cb_sptr <- newStablePtr cb
+-    let cbData :: CompletionData
+-        cbData = CompletionData hdl cb_sptr
+-    r <- allocaBytes #{size HASKELL_OVERLAPPED} $ \hs_lpol ->
+-      with cbData $ \cdData -> do
+-        zeroOverlapped hs_lpol
+-        let lpol = castPtr hs_lpol
+-        pokeOffsetOverlapped lpol offset
+-        -- If doing a synchronous request then register an event object.
+-        -- This event object MUST be manual reset per MSDN.
+-        case async of
+-          True -> f hs_lpol cdData
+-          False -> do
+-            event <- failIfNull "withRequest (create)" $
+-                       c_CreateEvent nullPtr True False nullPtr
+-            debugIO $ "{{ event " ++ show event ++ " for " ++ show hs_lpol
+-            pokeEventOverlapped lpol event
+-            res <- f hs_lpol cdData
+-            -- Once the request has finished, close the object and free it.
+-            failIfFalse_ "withRequest (free)" $ c_CloseHandle event
+-            return res
+-
+-    freeStablePtr cb_sptr
+-    return r
+-
++    hs_lpol <- mallocBytes #{const sizeof (HASKELL_OVERLAPPED) + sizeof (CompletionData)}
++    let cdData = requestData hs_lpol
++    poke cdData (CompletionData hdl cb_sptr)
++    zeroOverlapped hs_lpol
++    let lpol = castPtr hs_lpol
++    pokeOffsetOverlapped lpol offset
++    let release = do
++          done <- retire hs_lpol cdData
++          when done $ freeRequest hs_lpol
++    -- If doing a synchronous request then register an event object.
++    -- This event object MUST be manual reset per MSDN.
++    flip finally release $ case async of
++      True -> f hs_lpol cdData
++      False -> do
++        event <- failIfNull "withRequest (create)" $
++                   c_CreateEvent nullPtr True False nullPtr
++        debugIO $ "{{ event " ++ show event ++ " for " ++ show hs_lpol
++        pokeEventOverlapped lpol event
++        res <- f hs_lpol cdData
++        -- Once the request has finished, close the object and free it.
++        failIfFalse_ "withRequest (free)" $ c_CloseHandle event
++        return res
++
++requestData :: Ptr HASKELL_OVERLAPPED -> Ptr CompletionData
++requestData hs_lpol = castPtr (hs_lpol `plusPtr` #{size HASKELL_OVERLAPPED})
++
++-- | Free a request made by 'withRequest'.
++freeRequest :: Ptr HASKELL_OVERLAPPED -> IO ()
++freeRequest hs_lpol = do
++    cd <- peek (requestData hs_lpol)
++    freeStablePtr (cdCallback cd)
++    free hs_lpol
++
++foreign import ccall unsafe "NtQueryInformationFile"
++    c_NtQueryInformationFile :: HANDLE -> Ptr () -> Ptr ULONG -> ULONG -> Int32
++                             -> IO NTSTATUS
++
++-- | Whether requests on the handle that succeed immediately queue no
++-- completion packet.  Assumed so when the handle can't be queried.
++skipsCompletionPortOnSuccess :: HANDLE -> IO Bool
++skipsCompletionPortOnSuccess hdl =
++    -- An IO_STATUS_BLOCK
++    allocaBytes (2 * #{size ULONG_PTR}) $ \iosb ->
++      alloca $ \flags -> do
++        poke flags 0
++        -- FileIoCompletionNotificationInformation
++        status <- c_NtQueryInformationFile hdl iosb flags #{size ULONG} 41
++        modes <- peek flags
++        return $ status /= #{const STATUS_SUCCESS}
++              || modes .&. #{const FILE_SKIP_COMPLETION_PORT_ON_SUCCESS} /= 0
+ 
+ -- | Create an event object for use when the HANDLE isn't asynchronous
+ foreign import ccall unsafe "windows.h CreateEventW"
+--- a/libraries/ghc-internal/src/GHC/Internal/Event/Windows.hsc
++++ b/libraries/ghc-internal/src/GHC/Internal/Event/Windows.hsc
+@@ -315,6 +315,17 @@
+ nullReq = castPtr $ unsafePerformIO $ new (0 :: Int)
+ {-# NOINLINE nullReq #-}
+ 
++-- | Marks a request whose completion packet the I/O manager has dequeued.
++dequeuedReq :: Ptr CompletionData
++dequeuedReq = castPtr $ unsafePerformIO $ new (0 :: Int)
++{-# NOINLINE dequeuedReq #-}
++
++-- | Marks a request whose issuer has returned, leaving the I/O manager to free
++-- it when its completion packet arrives.
++orphanReq :: Ptr CompletionData
++orphanReq = castPtr $ unsafePerformIO $ new (0 :: Int)
++{-# NOINLINE orphanReq #-}
++
+ -- I don't expect a lot of events, so a simple linked lists should be enough.
+ type EventElements = [(Event, HandleData)]
+ data EventData = EventData { evtTopLevel :: !Event, evtElems :: !EventElements }
+@@ -553,11 +564,33 @@
+       -- Note [Memory Management]
+       -- ~~~~~~~~~~~~~~~~~~~~~~~~
+       -- These callback data and especially the overlapped structs have to keep
+-      -- alive throughout the entire lifetime of the requests.   Since this
+-      -- function will block until done so it can call completionCB at the end
+-      -- we can safely use dynamic memory management here and so reduce the
+-      -- possibility of memory errors.
+-      withRequest async offset h completionCB' $ \hs_lpol cdData -> do
++      -- alive throughout the entire lifetime of the requests, which lasts until
++      -- the request's completion packet, if it gets one, is dequeued.  That can
++      -- be after this function returns: a request handled inline may still
++      -- queue a packet, and so may one that is cancelled.  The request's
++      -- CompletionData slot hands it over:
++      --
++      --   * The I/O manager swaps in dequeuedReq when it dequeues the packet,
++      --     and runs the callback if the slot held the CompletionData.
++      --   * Handling a request inline claims it by swapping the CompletionData
++      --     for nullReq, which fails once the I/O manager has it.
++      --   * On returning we swap in orphanReq.  If the packet was dequeued, or
++      --     none is due, we free the request; otherwise the I/O manager frees
++      --     it when it sees orphanReq.
++      packetDue <- newIORef False
++      claimed <- newIORef False
++      let retire hs_lpol cdData = do
++            let ptr_lpol = hs_lpol `plusPtr` cdOffset
++            oldDataPtr <- I.exchangePtr ptr_lpol orphanReq
++            inline <- readIORef claimed
++            -- The I/O manager has the request, and may still be reading it.
++            when (oldDataPtr == dequeuedReq && not inline) $
++              uninterruptibleMask_ (readMVar signal) >> return ()
++            due <- readIORef packetDue
++            when (due && oldDataPtr == cdData) $
++              removeRequest >> return ()
++            return $ oldDataPtr == dequeuedReq || not due
++      withRequest async offset h completionCB' retire $ \hs_lpol cdData -> do
+         let ptr_lpol = hs_lpol `plusPtr` cdOffset
+         let lpol = castPtr hs_lpol
+         -- We need to add the payload before calling startCBResult, the reason being
+@@ -579,13 +612,26 @@
+                 ++ " ptr_lpol:" ++ show ptr_lpol
+                 ++ " *ptr_lpol:" ++ show cdDataCheck
+ 
+-        (startCBResult, startErr) <- startCB lpol `onException`
++        -- Cleared so that err below tells whether the request went pending.
++        (startCBResult, startErr) <- (FFI.setLastError 0 >> startCB lpol) `onException`
+                         (CbError `fmap` Win32.getLastError) >>= \result -> do
+           -- Check to see if the operation was completed on a
+           -- non-overlapping handle or was completed immediately.
+           -- e.g. stdio redirection or data in cache, FAST I/O.
+           success <- FFI.overlappedIOStatus lpol
+           err     <- getLastError
++          -- A request that went pending queues a completion packet, and so does
++          -- one that succeeded immediately unless the handle skips the port
++          -- on success.
++          due <- case (result, async) of
++            (CbError _, _) -> return False
++            (_, False) -> return False
++            _ | err == #{const ERROR_IO_PENDING}
++                || err == #{const ERROR_IO_INCOMPLETE}
++                || err == #{const ERROR_MORE_DATA} -> return True
++            (CbNone False, _) -> return False
++            _ -> fmap not $ FFI.skipsCompletionPortOnSuccess h
++          writeIORef packetDue due
+           -- Determine if the caller has done any checking.  If not then check
+           -- to see if the request was completed synchronously.  We have to
+           -- in order to prevent deadlocks since if it has completed
+@@ -680,11 +726,13 @@
+                           True -> uninterruptibleMask_ (readMVar signal) >> return ()
+                           False -> do
+                             _ <- FFI.getOverlappedResult h lpol True
+-                            oldDataPtr <- I.exchangePtr ptr_lpol nullReq
+-                            when (oldDataPtr == cdData) $
+-                              do reqs1 <- removeRequest
+-                                 debugIO $ "-1.. " ++ show reqs1 ++ " requests queued after error."
+-                                 completionCB' (fromIntegral nerr) 0
++                            claimedInline <- I.compareExchangePtr ptr_lpol cdData nullReq
++                            if claimedInline
++                              then do writeIORef claimed True
++                                      reqs1 <- removeRequest
++                                      debugIO $ "-1.. " ++ show reqs1 ++ " requests queued after error."
++                                      completionCB' (fromIntegral nerr) 0
++                              else uninterruptibleMask_ (readMVar signal) >> return ()
+                         when (not threadedIOMgr) $
+                           do -- Run timeouts. This way if we canceled the last
+                              -- IO Request and have no timer events waiting we
+@@ -708,10 +756,11 @@
+         case startCBResult of
+           CbPending    -> runner
+           CbDone rdata -> do
+-            oldDataPtr <- I.exchangePtr ptr_lpol nullReq
+-            if (oldDataPtr == cdData)
++            claimedInline <- I.compareExchangePtr ptr_lpol cdData nullReq
++            if claimedInline
+               then
+-                do reqs2 <- removeRequest
++                do writeIORef claimed True
++                   reqs2 <- removeRequest
+                    debugIO $ "-1.. " ++ show reqs2 ++ " requests queued."
+                    debugIO $ dbgMsg $ ":: done " ++ show lpol ++ " - " ++ show rdata
+                    bytes <- if isJust rdata
+@@ -730,7 +779,7 @@
+                                     numBytes <- FFI.overlappedIONumBytes lpol
+                                     debugIO $ dbgMsg $ ":: done callback: " ++ show err ++ " - " ++ show numBytes
+                                     completionCB err (fromIntegral numBytes)
+-              else readMVar signal
++              else uninterruptibleMask_ (readMVar signal)
+           CbError err  -> do
+             reqs3 <- removeRequest
+             debugIO $ "-1.. " ++ show reqs3 ++ " requests queued."
+@@ -1067,17 +1116,16 @@
+         when (lpol /= nullPtr) $ do
+           let hs_lpol  = castPtr lpol :: Ptr FFI.HASKELL_OVERLAPPED
+           let ptr_lpol = castPtr (hs_lpol `plusPtr` cdOffset) :: Ptr (Ptr CompletionData)
+-          cdDataCheck <- peek ptr_lpol
+-          oldDataPtr <- I.exchangePtr ptr_lpol nullReq :: IO (Ptr CompletionData)
++          -- See Note [Memory Management]. Once the slot no longer holds the
++          -- CompletionData, the request's issuer may free it.
++          oldDataPtr <- I.exchangePtr ptr_lpol dequeuedReq :: IO (Ptr CompletionData)
+           debugIO $ " $ checking " ++ show lpol
+                     ++ " -en ptr_lpol: " ++ show ptr_lpol
+                     ++ " offset: " ++ show cdOffset
+-                    ++ " cdData: " ++ show cdDataCheck
+                     ++ " at idx " ++ show idx
+-          ptrd <- peek ptr_lpol
+           debugIO $ ":: nullReq " ++ show nullReq
+           debugIO $ ":: oldDataPtr " ++ show oldDataPtr
+-          debugIO $ ":: oldDataPtr (ptr)" ++ show ptrd
++          when (oldDataPtr == orphanReq) $ FFI.freeRequest hs_lpol
+           -- A nullPtr indicates that we received a request which we shouldn't
+           -- have. Essentially the field is 0 initialized and a nullPtr means
+           -- it wasn't given a payload.
+@@ -1086,7 +1134,8 @@
+           -- The former is an error while the latter is OK.  For now we treat
+           -- them both as the same, but external tools such as API monitor are
+           -- used to distinguish between the two when doing API tracing.
+-          when (oldDataPtr /= nullPtr && oldDataPtr /= castPtr nullReq) $
++          when (oldDataPtr /= nullPtr && oldDataPtr /= nullReq
++                && oldDataPtr /= dequeuedReq && oldDataPtr /= orphanReq) $
+             do debugIO $ "exchanged: " ++ show oldDataPtr
+                payload <- peek oldDataPtr :: IO CompletionData
+                cb <- deRefStablePtr (cdCallback payload)

@@ -32,3 +32,11 @@ msg pipe, partial read, skip       ReadFile=0 err=997  packets=1
 
 `ReadFile=1` is an immediate success. Without the flag it still queues a packet; with it, none. A
 request that goes pending (`err=997`, `ERROR_IO_PENDING`) queues one either way.
+
+## The fix we carry
+
+[`request-lifetime.patch`](request-lifetime.patch) keeps each request in one `malloc`'d block
+until the request has returned and any packet due for it has been dequeued. It's against GHC
+9.14.1 with our other WinIO patches applied, among them the backport of
+[!16838](https://gitlab.haskell.org/ghc/ghc/-/merge_requests/16838) and a change to the cancel
+path, so it doesn't apply cleanly on plain 9.14.1.
